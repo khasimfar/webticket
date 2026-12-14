@@ -1,0 +1,8 @@
+{
+  "name": "Anam Networks Service Portal",
+  "description": "Full-stack customer, technician, and admin service portal for Anam Networks fiber broadband, CCTV installation and repair, and networking hardware retail.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

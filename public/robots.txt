@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+Disallow: /customer/
+Disallow: /technician/
+Disallow: /admin/
+Disallow: /api/
+
+Sitemap: https://www.anamnetworks.com/sitemap.xml

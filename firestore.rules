@@ -1,0 +1,912 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerified() && request.auth.uid == uid;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerified() && request.auth.token.email == 'admin@anamnetworks.com';
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || (
+        isVerified() &&
+        userDocExists() &&
+        getUserData().role == 'admin' &&
+        getUserData().isActive == true
+      );
+    }
+
+    function isTechnician() {
+      return isVerified() &&
+        userDocExists() &&
+        getUserData().role == 'technician' &&
+        getUserData().isActive == true;
+    }
+
+    function hasValidTimestampsOnCreate() {
+      return incoming().createdAt == request.time && incoming().updatedAt == request.time;
+    }
+
+    function hasValidTimestampsOnUpdate() {
+      return incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+    }
+
+    function isStringBounded(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isBoundedStringArray(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is string);
+    }
+
+    function isBoundedMapArray(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is map);
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidUserAccount(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'phone', 'role', 'isActive', 'fcmTokens', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isValidId(data.uid)
+        && isStringBounded(data.email, 3, 200)
+        && isStringBounded(data.displayName, 1, 120)
+        && (!('phone' in data) || isStringBounded(data.phone, 0, 20))
+        && data.role in ['customer', 'technician', 'admin']
+        && data.isActive is bool
+        && (!('fcmTokens' in data) || isBoundedStringArray(data.fcmTokens, 5));
+    }
+
+    function isValidCustomerProfile(data) {
+      return data.keys().hasAll(['userId', 'fullName', 'phone', 'customerType', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'fullName', 'email', 'phone', 'alternatePhone', 'customerType', 'gstin', 'notes', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isValidId(data.userId)
+        && isStringBounded(data.fullName, 1, 120)
+        && (!('email' in data) || isStringBounded(data.email, 0, 200))
+        && isStringBounded(data.phone, 7, 20)
+        && (!('alternatePhone' in data) || isStringBounded(data.alternatePhone, 0, 20))
+        && data.customerType in ['residential', 'commercial']
+        && (!('gstin' in data) || isStringBounded(data.gstin, 0, 20))
+        && (!('notes' in data) || isStringBounded(data.notes, 0, 1000));
+    }
+
+    function isValidAddress(data) {
+      return data.keys().hasAll(['userId', 'label', 'line1', 'city', 'state', 'pincode', 'isDefault', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'label', 'line1', 'line2', 'landmark', 'city', 'state', 'pincode', 'serviceAreaId', 'isDefault', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isValidId(data.userId)
+        && isStringBounded(data.label, 1, 60)
+        && isStringBounded(data.line1, 3, 200)
+        && (!('line2' in data) || isStringBounded(data.line2, 0, 200))
+        && (!('landmark' in data) || isStringBounded(data.landmark, 0, 120))
+        && isStringBounded(data.city, 2, 80)
+        && isStringBounded(data.state, 2, 80)
+        && isStringBounded(data.pincode, 6, 10)
+        && (!('serviceAreaId' in data) || isStringBounded(data.serviceAreaId, 0, 128))
+        && data.isDefault is bool;
+    }
+
+    function isValidServiceArea(data) {
+      return data.keys().hasAll(['name', 'city', 'pincode', 'fiberAvailable', 'cctvAvailable', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'city', 'pincode', 'fiberAvailable', 'cctvAvailable', 'maxSpeedMbps', 'estimatedInstallHours', 'isActive', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isStringBounded(data.name, 2, 120)
+        && isStringBounded(data.city, 2, 80)
+        && isStringBounded(data.pincode, 6, 10)
+        && data.fiberAvailable is bool
+        && data.cctvAvailable is bool
+        && (!('maxSpeedMbps' in data) || (data.maxSpeedMbps is number && data.maxSpeedMbps >= 0))
+        && (!('estimatedInstallHours' in data) || (data.estimatedInstallHours is number && data.estimatedInstallHours >= 0))
+        && data.isActive is bool;
+    }
+
+    function isValidInternetPlan(data) {
+      return data.keys().hasAll(['name', 'slug', 'category', 'speedMbps', 'monthlyPriceInr', 'installationFeeInr', 'fupDataGb', 'availabilityStatus', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'slug', 'category', 'speedMbps', 'uploadMbps', 'monthlyPriceInr', 'installationFeeInr', 'fupDataGb', 'postFupSpeedMbps', 'availabilityStatus', 'description', 'features', 'isActive', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isStringBounded(data.name, 2, 120)
+        && isStringBounded(data.slug, 2, 120)
+        && data.category in ['home', 'business']
+        && data.speedMbps is number && data.speedMbps > 0
+        && (!('uploadMbps' in data) || (data.uploadMbps is number && data.uploadMbps > 0))
+        && data.monthlyPriceInr is number && data.monthlyPriceInr >= 0
+        && data.installationFeeInr is number && data.installationFeeInr >= 0
+        && data.fupDataGb is number && data.fupDataGb >= 0
+        && (!('postFupSpeedMbps' in data) || (data.postFupSpeedMbps is number && data.postFupSpeedMbps >= 0))
+        && data.availabilityStatus in ['available', 'limited', 'discontinued']
+        && (!('description' in data) || isStringBounded(data.description, 0, 500))
+        && (!('features' in data) || isBoundedStringArray(data.features, 10))
+        && data.isActive is bool;
+    }
+
+    function isValidSubscription(data) {
+      return data.keys().hasAll(['userId', 'planId', 'planName', 'connectionCode', 'status', 'monthlyFeeInr', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'planId', 'planName', 'addressId', 'serviceAreaId', 'connectionCode', 'status', 'activationDate', 'renewalDate', 'monthlyFeeInr', 'staticIp', 'routerSerial', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isValidId(data.userId)
+        && isValidId(data.planId)
+        && isStringBounded(data.planName, 1, 120)
+        && (!('addressId' in data) || isStringBounded(data.addressId, 0, 128))
+        && (!('serviceAreaId' in data) || isStringBounded(data.serviceAreaId, 0, 128))
+        && isStringBounded(data.connectionCode, 3, 40)
+        && data.status in ['pending_activation', 'active', 'suspended', 'cancelled']
+        && (!('activationDate' in data) || isStringBounded(data.activationDate, 0, 40))
+        && (!('renewalDate' in data) || isStringBounded(data.renewalDate, 0, 40))
+        && data.monthlyFeeInr is number && data.monthlyFeeInr >= 0
+        && (!('staticIp' in data) || isStringBounded(data.staticIp, 0, 60))
+        && (!('routerSerial' in data) || isStringBounded(data.routerSerial, 0, 80));
+    }
+
+    function isValidConnectionRequest(data) {
+      return data.keys().hasAll(['userId', 'customerName', 'phone', 'addressText', 'pincode', 'planId', 'planName', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'customerName', 'phone', 'email', 'addressText', 'pincode', 'serviceAreaId', 'planId', 'planName', 'preferredSlot', 'status', 'assignedTechnicianId', 'adminNotes', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isValidId(data.userId)
+        && isStringBounded(data.customerName, 2, 120)
+        && isStringBounded(data.phone, 7, 20)
+        && (!('email' in data) || isStringBounded(data.email, 0, 200))
+        && isStringBounded(data.addressText, 5, 400)
+        && isStringBounded(data.pincode, 6, 10)
+        && (!('serviceAreaId' in data) || isStringBounded(data.serviceAreaId, 0, 128))
+        && isStringBounded(data.planId, 1, 128)
+        && isStringBounded(data.planName, 1, 120)
+        && (!('preferredSlot' in data) || isStringBounded(data.preferredSlot, 0, 80))
+        && data.status in ['pending', 'feasibility_check', 'approved', 'scheduled', 'activated', 'rejected']
+        && (!('assignedTechnicianId' in data) || isStringBounded(data.assignedTechnicianId, 0, 128))
+        && (!('adminNotes' in data) || isStringBounded(data.adminNotes, 0, 1000));
+    }
+
+    function isValidCctvRequest(data) {
+      return data.keys().hasAll(['userId', 'customerName', 'phone', 'requestType', 'propertyType', 'addressText', 'pincode', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'customerName', 'phone', 'email', 'requestType', 'propertyType', 'cameraCountEstimate', 'addressText', 'pincode', 'description', 'status', 'quotedAmountInr', 'assignedTechnicianId', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isValidId(data.userId)
+        && isStringBounded(data.customerName, 2, 120)
+        && isStringBounded(data.phone, 7, 20)
+        && (!('email' in data) || isStringBounded(data.email, 0, 200))
+        && data.requestType in ['survey', 'installation', 'repair', 'amc']
+        && data.propertyType in ['home', 'shop', 'office', 'warehouse']
+        && (!('cameraCountEstimate' in data) || (data.cameraCountEstimate is number && data.cameraCountEstimate >= 0))
+        && isStringBounded(data.addressText, 5, 400)
+        && isStringBounded(data.pincode, 6, 10)
+        && (!('description' in data) || isStringBounded(data.description, 0, 1000))
+        && data.status in ['pending', 'survey_scheduled', 'quoted', 'approved', 'in_progress', 'completed', 'cancelled']
+        && (!('quotedAmountInr' in data) || (data.quotedAmountInr is number && data.quotedAmountInr >= 0))
+        && (!('assignedTechnicianId' in data) || isStringBounded(data.assignedTechnicianId, 0, 128));
+    }
+
+    function isValidTicket(data) {
+      return data.keys().hasAll(['ticketNumber', 'userId', 'category', 'priority', 'subject', 'description', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ticketNumber', 'userId', 'customerName', 'customerPhone', 'category', 'priority', 'subject', 'description', 'addressText', 'attachmentUrls', 'status', 'assignedTechnicianId', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isStringBounded(data.ticketNumber, 4, 40)
+        && isValidId(data.userId)
+        && (!('customerName' in data) || isStringBounded(data.customerName, 0, 120))
+        && (!('customerPhone' in data) || isStringBounded(data.customerPhone, 0, 20))
+        && data.category in ['internet_down', 'slow_speed', 'billing', 'cctv_no_signal', 'cctv_recording', 'hardware_warranty', 'other']
+        && data.priority in ['low', 'medium', 'high', 'critical']
+        && isStringBounded(data.subject, 3, 200)
+        && isStringBounded(data.description, 5, 2000)
+        && (!('addressText' in data) || isStringBounded(data.addressText, 0, 400))
+        && (!('attachmentUrls' in data) || isBoundedStringArray(data.attachmentUrls, 5))
+        && data.status in ['open', 'assigned', 'in_progress', 'waiting_customer', 'resolved', 'closed']
+        && (!('assignedTechnicianId' in data) || isStringBounded(data.assignedTechnicianId, 0, 128));
+    }
+
+    function isValidTicketMessage(data) {
+      return data.keys().hasAll(['ticketId', 'ticketOwnerId', 'senderId', 'senderName', 'senderRole', 'message', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ticketId', 'ticketOwnerId', 'assignedTechnicianId', 'senderId', 'senderName', 'senderRole', 'message', 'attachmentUrl', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isValidId(data.ticketId)
+        && isValidId(data.ticketOwnerId)
+        && (!('assignedTechnicianId' in data) || isStringBounded(data.assignedTechnicianId, 0, 128))
+        && isValidId(data.senderId)
+        && isStringBounded(data.senderName, 1, 120)
+        && data.senderRole in ['customer', 'technician', 'admin']
+        && isStringBounded(data.message, 1, 2000)
+        && (!('attachmentUrl' in data) || isStringBounded(data.attachmentUrl, 0, 500));
+    }
+
+    function isValidAppointment(data) {
+      return data.keys().hasAll(['userId', 'relatedType', 'relatedId', 'scheduledDate', 'timeSlot', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'customerName', 'customerPhone', 'addressText', 'relatedType', 'relatedId', 'technicianId', 'technicianName', 'scheduledDate', 'timeSlot', 'status', 'notes', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isValidId(data.userId)
+        && (!('customerName' in data) || isStringBounded(data.customerName, 0, 120))
+        && (!('customerPhone' in data) || isStringBounded(data.customerPhone, 0, 20))
+        && (!('addressText' in data) || isStringBounded(data.addressText, 0, 400))
+        && data.relatedType in ['connection', 'cctv', 'ticket']
+        && isStringBounded(data.relatedId, 1, 128)
+        && (!('technicianId' in data) || isStringBounded(data.technicianId, 0, 128))
+        && (!('technicianName' in data) || isStringBounded(data.technicianName, 0, 120))
+        && isStringBounded(data.scheduledDate, 4, 20)
+        && isStringBounded(data.timeSlot, 2, 60)
+        && data.status in ['scheduled', 'rescheduled', 'completed', 'cancelled']
+        && (!('notes' in data) || isStringBounded(data.notes, 0, 500));
+    }
+
+    function isValidTechnicianJob(data) {
+      return data.keys().hasAll(['jobNumber', 'technicianId', 'customerId', 'customerName', 'customerPhone', 'serviceAddress', 'jobType', 'status', 'customerConfirmed', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['jobNumber', 'technicianId', 'technicianName', 'customerId', 'customerName', 'customerPhone', 'serviceAddress', 'jobType', 'relatedCollection', 'relatedId', 'status', 'workNotes', 'beforeImageUrls', 'afterImageUrls', 'materialsUsed', 'deviceSerialNumbers', 'installationDetails', 'customerConfirmed', 'customerConfirmationNote', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isStringBounded(data.jobNumber, 4, 40)
+        && isValidId(data.technicianId)
+        && (!('technicianName' in data) || isStringBounded(data.technicianName, 0, 120))
+        && isValidId(data.customerId)
+        && isStringBounded(data.customerName, 1, 120)
+        && isStringBounded(data.customerPhone, 5, 20)
+        && isStringBounded(data.serviceAddress, 3, 400)
+        && data.jobType in ['internet_install', 'internet_repair', 'cctv_survey', 'cctv_install', 'cctv_repair', 'cctv_amc']
+        && (!('relatedCollection' in data) || isStringBounded(data.relatedCollection, 0, 60))
+        && (!('relatedId' in data) || isStringBounded(data.relatedId, 0, 128))
+        && data.status in ['assigned', 'accepted', 'on_the_way', 'work_started', 'waiting_for_material', 'completed', 'cancelled']
+        && (!('workNotes' in data) || isStringBounded(data.workNotes, 0, 2000))
+        && (!('beforeImageUrls' in data) || isBoundedStringArray(data.beforeImageUrls, 5))
+        && (!('afterImageUrls' in data) || isBoundedStringArray(data.afterImageUrls, 5))
+        && (!('materialsUsed' in data) || isBoundedMapArray(data.materialsUsed, 15))
+        && (!('deviceSerialNumbers' in data) || isBoundedStringArray(data.deviceSerialNumbers, 15))
+        && (!('installationDetails' in data) || isStringBounded(data.installationDetails, 0, 1500))
+        && data.customerConfirmed is bool
+        && (!('customerConfirmationNote' in data) || isStringBounded(data.customerConfirmationNote, 0, 500));
+    }
+
+    function isValidProductCategory(data) {
+      return data.keys().hasAll(['name', 'slug', 'sortOrder', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'slug', 'description', 'sortOrder', 'isActive', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isStringBounded(data.name, 2, 80)
+        && isStringBounded(data.slug, 2, 80)
+        && (!('description' in data) || isStringBounded(data.description, 0, 400))
+        && data.sortOrder is number
+        && data.isActive is bool;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['sku', 'name', 'slug', 'categoryName', 'brand', 'priceInr', 'gstRatePercent', 'stockQuantity', 'lowStockThreshold', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['sku', 'name', 'slug', 'categoryId', 'categoryName', 'brand', 'priceInr', 'mrpInr', 'gstRatePercent', 'stockQuantity', 'lowStockThreshold', 'unit', 'imageUrls', 'specs', 'shortDescription', 'description', 'isActive', 'isFeatured', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isStringBounded(data.sku, 2, 60)
+        && isStringBounded(data.name, 2, 160)
+        && isStringBounded(data.slug, 2, 160)
+        && (!('categoryId' in data) || isStringBounded(data.categoryId, 0, 128))
+        && isStringBounded(data.categoryName, 1, 80)
+        && isStringBounded(data.brand, 1, 80)
+        && data.priceInr is number && data.priceInr >= 0
+        && (!('mrpInr' in data) || (data.mrpInr is number && data.mrpInr >= 0))
+        && data.gstRatePercent is number && data.gstRatePercent >= 0 && data.gstRatePercent <= 28
+        && data.stockQuantity is number && data.stockQuantity >= 0
+        && data.lowStockThreshold is number && data.lowStockThreshold >= 0
+        && (!('unit' in data) || isStringBounded(data.unit, 1, 30))
+        && (!('imageUrls' in data) || isBoundedStringArray(data.imageUrls, 5))
+        && (!('specs' in data) || data.specs is map)
+        && (!('shortDescription' in data) || isStringBounded(data.shortDescription, 0, 300))
+        && (!('description' in data) || isStringBounded(data.description, 0, 2000))
+        && data.isActive is bool
+        && (!('isFeatured' in data) || data.isFeatured is bool);
+    }
+
+    function isValidInventoryTransaction(data) {
+      return data.keys().hasAll(['productId', 'type', 'quantityDelta', 'previousStock', 'newStock', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['productId', 'productName', 'sku', 'type', 'quantityDelta', 'previousStock', 'newStock', 'referenceId', 'reason', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isValidId(data.productId)
+        && (!('productName' in data) || isStringBounded(data.productName, 0, 160))
+        && (!('sku' in data) || isStringBounded(data.sku, 0, 60))
+        && data.type in ['purchase', 'sale', 'job_issue', 'adjustment', 'return']
+        && data.quantityDelta is number
+        && data.previousStock is number && data.previousStock >= 0
+        && data.newStock is number && data.newStock >= 0
+        && (!('referenceId' in data) || isStringBounded(data.referenceId, 0, 128))
+        && (!('reason' in data) || isStringBounded(data.reason, 0, 300));
+    }
+
+    function isValidCart(data) {
+      return data.keys().hasAll(['userId', 'items', 'subtotalInr', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'items', 'subtotalInr', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isValidId(data.userId)
+        && isBoundedMapArray(data.items, 25)
+        && data.subtotalInr is number && data.subtotalInr >= 0;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll(['orderNumber', 'userId', 'fulfilmentType', 'items', 'subtotalInr', 'gstTotalInr', 'totalInr', 'paymentMethod', 'paymentStatus', 'orderStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orderNumber', 'userId', 'customerName', 'customerPhone', 'customerEmail', 'fulfilmentType', 'shippingAddressText', 'pincode', 'items', 'subtotalInr', 'gstTotalInr', 'deliveryFeeInr', 'totalInr', 'paymentMethod', 'paymentStatus', 'orderStatus', 'trackingNote', 'invoiceId', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isStringBounded(data.orderNumber, 4, 40)
+        && isValidId(data.userId)
+        && (!('customerName' in data) || isStringBounded(data.customerName, 0, 120))
+        && (!('customerPhone' in data) || isStringBounded(data.customerPhone, 0, 20))
+        && (!('customerEmail' in data) || isStringBounded(data.customerEmail, 0, 200))
+        && data.fulfilmentType in ['delivery', 'store_pickup']
+        && (!('shippingAddressText' in data) || isStringBounded(data.shippingAddressText, 0, 400))
+        && (!('pincode' in data) || isStringBounded(data.pincode, 0, 10))
+        && isBoundedMapArray(data.items, 25)
+        && data.subtotalInr is number && data.subtotalInr >= 0
+        && data.gstTotalInr is number && data.gstTotalInr >= 0
+        && (!('deliveryFeeInr' in data) || (data.deliveryFeeInr is number && data.deliveryFeeInr >= 0))
+        && data.totalInr is number && data.totalInr >= 0
+        && data.paymentMethod in ['manual_upi', 'bank_transfer', 'cash_on_pickup', 'gateway']
+        && data.paymentStatus in ['pending', 'verification_pending', 'paid', 'failed', 'refunded']
+        && data.orderStatus in ['placed', 'confirmed', 'packed', 'dispatched', 'ready_for_pickup', 'delivered', 'cancelled']
+        && (!('trackingNote' in data) || isStringBounded(data.trackingNote, 0, 500))
+        && (!('invoiceId' in data) || isStringBounded(data.invoiceId, 0, 128));
+    }
+
+    function isValidInvoice(data) {
+      return data.keys().hasAll(['invoiceNumber', 'userId', 'sourceType', 'lineItems', 'subtotalInr', 'cgstInr', 'sgstInr', 'totalInr', 'amountPaidInr', 'balanceDueInr', 'status', 'issueDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['invoiceNumber', 'userId', 'customerName', 'customerPhone', 'customerGstin', 'sourceType', 'sourceId', 'lineItems', 'subtotalInr', 'cgstInr', 'sgstInr', 'totalInr', 'amountPaidInr', 'balanceDueInr', 'status', 'issueDate', 'dueDate', 'terms', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isStringBounded(data.invoiceNumber, 4, 40)
+        && isValidId(data.userId)
+        && (!('customerName' in data) || isStringBounded(data.customerName, 0, 120))
+        && (!('customerPhone' in data) || isStringBounded(data.customerPhone, 0, 20))
+        && (!('customerGstin' in data) || isStringBounded(data.customerGstin, 0, 20))
+        && data.sourceType in ['order', 'subscription', 'cctv_service', 'installation']
+        && (!('sourceId' in data) || isStringBounded(data.sourceId, 0, 128))
+        && isBoundedMapArray(data.lineItems, 25)
+        && data.subtotalInr is number && data.subtotalInr >= 0
+        && data.cgstInr is number && data.cgstInr >= 0
+        && data.sgstInr is number && data.sgstInr >= 0
+        && data.totalInr is number && data.totalInr >= 0
+        && data.amountPaidInr is number && data.amountPaidInr >= 0
+        && data.balanceDueInr is number && data.balanceDueInr >= 0
+        && data.status in ['unpaid', 'partially_paid', 'verification_pending', 'paid', 'void']
+        && isStringBounded(data.issueDate, 4, 20)
+        && (!('dueDate' in data) || isStringBounded(data.dueDate, 0, 20))
+        && (!('terms' in data) || isStringBounded(data.terms, 0, 1000));
+    }
+
+    function isValidPayment(data) {
+      return data.keys().hasAll(['paymentNumber', 'invoiceId', 'userId', 'amountInr', 'method', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['paymentNumber', 'invoiceId', 'orderId', 'userId', 'customerName', 'amountInr', 'method', 'upiReferenceNumber', 'bankReference', 'receiptImageUrl', 'payerNote', 'status', 'verifiedBy', 'rejectionReason', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isStringBounded(data.paymentNumber, 4, 40)
+        && isValidId(data.invoiceId)
+        && (!('orderId' in data) || isStringBounded(data.orderId, 0, 128))
+        && isValidId(data.userId)
+        && (!('customerName' in data) || isStringBounded(data.customerName, 0, 120))
+        && data.amountInr is number && data.amountInr > 0
+        && data.method in ['upi_manual', 'bank_transfer', 'cash', 'gateway']
+        && (!('upiReferenceNumber' in data) || isStringBounded(data.upiReferenceNumber, 0, 100))
+        && (!('bankReference' in data) || isStringBounded(data.bankReference, 0, 100))
+        && (!('receiptImageUrl' in data) || isStringBounded(data.receiptImageUrl, 0, 500))
+        && (!('payerNote' in data) || isStringBounded(data.payerNote, 0, 400))
+        && data.status in ['submitted', 'verified', 'rejected']
+        && (!('verifiedBy' in data) || isStringBounded(data.verifiedBy, 0, 128))
+        && (!('rejectionReason' in data) || isStringBounded(data.rejectionReason, 0, 400));
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['userId', 'title', 'body', 'category', 'isRead', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'title', 'body', 'category', 'linkPath', 'isRead', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isValidId(data.userId)
+        && isStringBounded(data.title, 1, 140)
+        && isStringBounded(data.body, 1, 500)
+        && data.category in ['ticket', 'order', 'payment', 'job', 'connection', 'system']
+        && (!('linkPath' in data) || isStringBounded(data.linkPath, 0, 200))
+        && data.isRead is bool;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll(['companyName', 'domain', 'gstin', 'supportEmail', 'supportPhone', 'upiId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['companyName', 'domain', 'gstin', 'supportEmail', 'salesEmail', 'supportPhone', 'whatsappPhone', 'registeredAddress', 'storePickupAddress', 'upiId', 'upiMerchantName', 'bankName', 'bankAccountName', 'bankAccountNumber', 'bankIfsc', 'invoiceTerms', 'paymentGatewayProvider', 'paymentGatewayConfigured', 'fcmVapidConfigured', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isStringBounded(data.companyName, 1, 120)
+        && isStringBounded(data.domain, 1, 160)
+        && isStringBounded(data.gstin, 1, 20)
+        && isStringBounded(data.supportEmail, 3, 200)
+        && (!('salesEmail' in data) || isStringBounded(data.salesEmail, 0, 200))
+        && isStringBounded(data.supportPhone, 5, 30)
+        && (!('whatsappPhone' in data) || isStringBounded(data.whatsappPhone, 0, 30))
+        && (!('registeredAddress' in data) || isStringBounded(data.registeredAddress, 0, 400))
+        && (!('storePickupAddress' in data) || isStringBounded(data.storePickupAddress, 0, 400))
+        && isStringBounded(data.upiId, 3, 120)
+        && (!('upiMerchantName' in data) || isStringBounded(data.upiMerchantName, 0, 120))
+        && (!('bankName' in data) || isStringBounded(data.bankName, 0, 120))
+        && (!('bankAccountName' in data) || isStringBounded(data.bankAccountName, 0, 120))
+        && (!('bankAccountNumber' in data) || isStringBounded(data.bankAccountNumber, 0, 40))
+        && (!('bankIfsc' in data) || isStringBounded(data.bankIfsc, 0, 20))
+        && (!('invoiceTerms' in data) || isStringBounded(data.invoiceTerms, 0, 1200))
+        && (!('paymentGatewayProvider' in data) || isStringBounded(data.paymentGatewayProvider, 0, 60))
+        && (!('paymentGatewayConfigured' in data) || data.paymentGatewayConfigured is bool)
+        && (!('fcmVapidConfigured' in data) || data.fcmVapidConfigured is bool);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['actorUid', 'actorRole', 'action', 'targetCollection', 'targetId', 'summary', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['actorUid', 'actorEmail', 'actorRole', 'action', 'targetCollection', 'targetId', 'summary', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isValidId(data.actorUid)
+        && (!('actorEmail' in data) || isStringBounded(data.actorEmail, 0, 200))
+        && data.actorRole in ['customer', 'technician', 'admin']
+        && isStringBounded(data.action, 2, 100)
+        && isStringBounded(data.targetCollection, 1, 80)
+        && isStringBounded(data.targetId, 1, 128)
+        && isStringBounded(data.summary, 1, 400);
+    }
+
+    function isValidStaffInvite(data) {
+      return data.keys().hasAll(['email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'displayName', 'phone', 'role', 'status', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'])
+        && isStringBounded(data.email, 3, 200)
+        && isStringBounded(data.displayName, 1, 120)
+        && (!('phone' in data) || isStringBounded(data.phone, 0, 20))
+        && data.role in ['technician', 'admin']
+        && data.status in ['pending', 'claimed', 'revoked'];
+    }
+
+    // 4. Collection Rules
+
+    // users
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isVerified()
+        && isValidUserAccount(incoming())
+        && hasValidTimestampsOnCreate()
+        && incoming().uid == userId
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().email == request.auth.token.email &&
+            incoming().isActive == true &&
+            (
+              incoming().role == 'customer' ||
+              (isBootstrapAdmin() && incoming().role == 'admin')
+            )
+          )
+        );
+      allow update: if isValidId(userId)
+        && isVerified()
+        && isValidUserAccount(incoming())
+        && hasValidTimestampsOnUpdate()
+        && incoming().uid == existing().uid
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().isActive == existing().isActive &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'fcmTokens', 'updatedAt', 'updatedBy'])
+          )
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // staffInvites
+    match /staffInvites/{inviteId} {
+      allow get: if isValidId(inviteId) && (isAdmin() || (isVerified() && existing().email == request.auth.token.email));
+      allow list: if isAdmin() || (isVerified() && resource.data.email == request.auth.token.email);
+      allow create: if isValidId(inviteId) && isAdmin() && isValidStaffInvite(incoming()) && hasValidTimestampsOnCreate();
+      allow update: if isValidId(inviteId) && isAdmin() && isValidStaffInvite(incoming()) && hasValidTimestampsOnUpdate();
+      allow delete: if isValidId(inviteId) && isAdmin();
+    }
+
+    // customerProfiles
+    match /customerProfiles/{profileId} {
+      allow get: if isValidId(profileId) && (isOwner(profileId) || isAdmin());
+      allow list: if isAdmin() || (isVerified() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(profileId)
+        && isVerified()
+        && isValidCustomerProfile(incoming())
+        && hasValidTimestampsOnCreate()
+        && incoming().userId == profileId
+        && (isOwner(profileId) || isAdmin());
+      allow update: if isValidId(profileId)
+        && isVerified()
+        && isValidCustomerProfile(incoming())
+        && hasValidTimestampsOnUpdate()
+        && incoming().userId == existing().userId
+        && (
+          isAdmin() ||
+          (isOwner(profileId) && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'email', 'phone', 'alternatePhone', 'customerType', 'gstin', 'updatedAt', 'updatedBy']))
+        );
+      allow delete: if isValidId(profileId) && isAdmin();
+    }
+
+    // addresses
+    match /addresses/{addressId} {
+      allow get: if isValidId(addressId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isAdmin() || (isVerified() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(addressId)
+        && isVerified()
+        && isValidAddress(incoming())
+        && hasValidTimestampsOnCreate()
+        && (incoming().userId == request.auth.uid || isAdmin());
+      allow update: if isValidId(addressId)
+        && isVerified()
+        && isValidAddress(incoming())
+        && hasValidTimestampsOnUpdate()
+        && incoming().userId == existing().userId
+        && (
+          isAdmin() ||
+          (isOwner(existing().userId) && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'line1', 'line2', 'landmark', 'city', 'state', 'pincode', 'serviceAreaId', 'isDefault', 'updatedAt', 'updatedBy']))
+        );
+      allow delete: if isValidId(addressId) && (isOwner(existing().userId) || isAdmin());
+    }
+
+    // serviceAreas (public catalog)
+    match /serviceAreas/{areaId} {
+      allow get: if isValidId(areaId);
+      allow list: if true;
+      allow create: if isValidId(areaId) && isAdmin() && isValidServiceArea(incoming()) && hasValidTimestampsOnCreate();
+      allow update: if isValidId(areaId) && isAdmin() && isValidServiceArea(incoming()) && hasValidTimestampsOnUpdate();
+      allow delete: if isValidId(areaId) && isAdmin();
+    }
+
+    // internetPlans (public catalog)
+    match /internetPlans/{planId} {
+      allow get: if isValidId(planId);
+      allow list: if true;
+      allow create: if isValidId(planId) && isAdmin() && isValidInternetPlan(incoming()) && hasValidTimestampsOnCreate();
+      allow update: if isValidId(planId) && isAdmin() && isValidInternetPlan(incoming()) && hasValidTimestampsOnUpdate();
+      allow delete: if isValidId(planId) && isAdmin();
+    }
+
+    // subscriptions
+    match /subscriptions/{subscriptionId} {
+      allow get: if isValidId(subscriptionId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isAdmin() || (isVerified() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(subscriptionId) && isAdmin() && isValidSubscription(incoming()) && hasValidTimestampsOnCreate();
+      allow update: if isValidId(subscriptionId) && isAdmin() && isValidSubscription(incoming()) && hasValidTimestampsOnUpdate() && incoming().userId == existing().userId;
+      allow delete: if isValidId(subscriptionId) && isAdmin();
+    }
+
+    // connectionRequests
+    match /connectionRequests/{requestId} {
+      allow get: if isValidId(requestId) && (isOwner(existing().userId) || isAdmin() || (isTechnician() && existing().assignedTechnicianId == request.auth.uid));
+      allow list: if isAdmin()
+        || (isVerified() && resource.data.userId == request.auth.uid)
+        || (isTechnician() && resource.data.assignedTechnicianId == request.auth.uid);
+      allow create: if isValidId(requestId)
+        && isVerified()
+        && isValidConnectionRequest(incoming())
+        && hasValidTimestampsOnCreate()
+        && (
+          isAdmin() ||
+          (incoming().userId == request.auth.uid && incoming().status == 'pending')
+        );
+      allow update: if isValidId(requestId)
+        && isVerified()
+        && isValidConnectionRequest(incoming())
+        && hasValidTimestampsOnUpdate()
+        && incoming().userId == existing().userId
+        && isAdmin();
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    // cctvRequests
+    match /cctvRequests/{requestId} {
+      allow get: if isValidId(requestId) && (isOwner(existing().userId) || isAdmin() || (isTechnician() && existing().assignedTechnicianId == request.auth.uid));
+      allow list: if isAdmin()
+        || (isVerified() && resource.data.userId == request.auth.uid)
+        || (isTechnician() && resource.data.assignedTechnicianId == request.auth.uid);
+      allow create: if isValidId(requestId)
+        && isVerified()
+        && isValidCctvRequest(incoming())
+        && hasValidTimestampsOnCreate()
+        && (
+          isAdmin() ||
+          (incoming().userId == request.auth.uid && incoming().status == 'pending')
+        );
+      allow update: if isValidId(requestId)
+        && isVerified()
+        && isValidCctvRequest(incoming())
+        && hasValidTimestampsOnUpdate()
+        && incoming().userId == existing().userId
+        && (
+          isAdmin() ||
+          (isOwner(existing().userId) && existing().status == 'quoted' && incoming().status in ['approved', 'cancelled'] && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt', 'updatedBy']))
+        );
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    // tickets
+    match /tickets/{ticketId} {
+      allow get: if isValidId(ticketId) && (isOwner(existing().userId) || isAdmin() || (isTechnician() && existing().assignedTechnicianId == request.auth.uid));
+      allow list: if isAdmin()
+        || (isVerified() && resource.data.userId == request.auth.uid)
+        || (isTechnician() && resource.data.assignedTechnicianId == request.auth.uid);
+      allow create: if isValidId(ticketId)
+        && isVerified()
+        && isValidTicket(incoming())
+        && hasValidTimestampsOnCreate()
+        && (
+          isAdmin() ||
+          (incoming().userId == request.auth.uid && incoming().status == 'open')
+        );
+      allow update: if isValidId(ticketId)
+        && isVerified()
+        && isValidTicket(incoming())
+        && hasValidTimestampsOnUpdate()
+        && incoming().userId == existing().userId
+        && (
+          isAdmin() ||
+          (
+            isTechnician() &&
+            existing().assignedTechnicianId == request.auth.uid &&
+            existing().status != 'closed' &&
+            incoming().status in ['in_progress', 'waiting_customer', 'resolved'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt', 'updatedBy'])
+          ) ||
+          (
+            isOwner(existing().userId) &&
+            existing().status != 'closed' &&
+            incoming().status in ['open', 'closed'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt', 'updatedBy'])
+          )
+        );
+      allow delete: if isValidId(ticketId) && isAdmin();
+    }
+
+    // ticketMessages
+    match /ticketMessages/{messageId} {
+      allow get: if isValidId(messageId) && (
+        isAdmin() ||
+        isOwner(existing().ticketOwnerId) ||
+        (isTechnician() && existing().assignedTechnicianId == request.auth.uid)
+      );
+      allow list: if isAdmin()
+        || (isVerified() && resource.data.ticketOwnerId == request.auth.uid)
+        || (isTechnician() && resource.data.assignedTechnicianId == request.auth.uid);
+      allow create: if isValidId(messageId)
+        && isVerified()
+        && isValidTicketMessage(incoming())
+        && hasValidTimestampsOnCreate()
+        && exists(/databases/$(database)/documents/tickets/$(incoming().ticketId))
+        && incoming().senderId == request.auth.uid
+        && (
+          (isAdmin() && incoming().senderRole == 'admin') ||
+          (
+            get(/databases/$(database)/documents/tickets/$(incoming().ticketId)).data.userId == request.auth.uid &&
+            incoming().ticketOwnerId == request.auth.uid &&
+            incoming().senderRole == 'customer'
+          ) ||
+          (
+            isTechnician() &&
+            get(/databases/$(database)/documents/tickets/$(incoming().ticketId)).data.assignedTechnicianId == request.auth.uid &&
+            incoming().assignedTechnicianId == request.auth.uid &&
+            incoming().senderRole == 'technician'
+          )
+        );
+      allow update: if isValidId(messageId) && isAdmin() && isValidTicketMessage(incoming()) && hasValidTimestampsOnUpdate();
+      allow delete: if isValidId(messageId) && isAdmin();
+    }
+
+    // appointments
+    match /appointments/{appointmentId} {
+      allow get: if isValidId(appointmentId) && (
+        isAdmin() ||
+        isOwner(existing().userId) ||
+        (isTechnician() && existing().technicianId == request.auth.uid)
+      );
+      allow list: if isAdmin()
+        || (isVerified() && resource.data.userId == request.auth.uid)
+        || (isTechnician() && resource.data.technicianId == request.auth.uid);
+      allow create: if isValidId(appointmentId) && isAdmin() && isValidAppointment(incoming()) && hasValidTimestampsOnCreate();
+      allow update: if isValidId(appointmentId)
+        && isVerified()
+        && isValidAppointment(incoming())
+        && hasValidTimestampsOnUpdate()
+        && incoming().userId == existing().userId
+        && (
+          isAdmin() ||
+          (isTechnician() && existing().technicianId == request.auth.uid && existing().status != 'cancelled' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt', 'updatedBy']))
+        );
+      allow delete: if isValidId(appointmentId) && isAdmin();
+    }
+
+    // technicianJobs
+    match /technicianJobs/{jobId} {
+      allow get: if isValidId(jobId) && (
+        isAdmin() ||
+        (isTechnician() && existing().technicianId == request.auth.uid) ||
+        isOwner(existing().customerId)
+      );
+      allow list: if isAdmin()
+        || (isTechnician() && resource.data.technicianId == request.auth.uid)
+        || (isVerified() && resource.data.customerId == request.auth.uid);
+      allow create: if isValidId(jobId) && isAdmin() && isValidTechnicianJob(incoming()) && hasValidTimestampsOnCreate();
+      allow update: if isValidId(jobId)
+        && isVerified()
+        && isValidTechnicianJob(incoming())
+        && hasValidTimestampsOnUpdate()
+        && incoming().technicianId == existing().technicianId
+        && incoming().customerId == existing().customerId
+        && (
+          isAdmin() ||
+          (
+            isTechnician() &&
+            existing().technicianId == request.auth.uid &&
+            !(existing().status in ['completed', 'cancelled']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'workNotes', 'beforeImageUrls', 'afterImageUrls', 'materialsUsed', 'deviceSerialNumbers', 'installationDetails', 'updatedAt', 'updatedBy'])
+          ) ||
+          (
+            isOwner(existing().customerId) &&
+            existing().status in ['work_started', 'completed'] &&
+            existing().customerConfirmed == false &&
+            incoming().customerConfirmed == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['customerConfirmed', 'customerConfirmationNote', 'updatedAt', 'updatedBy'])
+          )
+        );
+      allow delete: if isValidId(jobId) && isAdmin();
+    }
+
+    // productCategories (public catalog)
+    match /productCategories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+      allow create: if isValidId(categoryId) && isAdmin() && isValidProductCategory(incoming()) && hasValidTimestampsOnCreate();
+      allow update: if isValidId(categoryId) && isAdmin() && isValidProductCategory(incoming()) && hasValidTimestampsOnUpdate();
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    // products (public catalog)
+    match /products/{productId} {
+      allow get: if isValidId(productId);
+      allow list: if true;
+      allow create: if isValidId(productId) && isAdmin() && isValidProduct(incoming()) && hasValidTimestampsOnCreate();
+      allow update: if isValidId(productId) && isAdmin() && isValidProduct(incoming()) && hasValidTimestampsOnUpdate();
+      allow delete: if isValidId(productId) && isAdmin();
+    }
+
+    // inventoryTransactions
+    match /inventoryTransactions/{transactionId} {
+      allow get: if isValidId(transactionId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(transactionId) && isAdmin() && isValidInventoryTransaction(incoming()) && hasValidTimestampsOnCreate();
+      allow update: if isValidId(transactionId) && isAdmin() && isValidInventoryTransaction(incoming()) && hasValidTimestampsOnUpdate();
+      allow delete: if isValidId(transactionId) && isAdmin();
+    }
+
+    // carts
+    match /carts/{cartId} {
+      allow get: if isValidId(cartId) && (isOwner(cartId) || isAdmin());
+      allow list: if isAdmin() || (isVerified() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(cartId) && isOwner(cartId) && isValidCart(incoming()) && hasValidTimestampsOnCreate() && incoming().userId == cartId;
+      allow update: if isValidId(cartId) && isOwner(cartId) && isValidCart(incoming()) && hasValidTimestampsOnUpdate() && incoming().userId == existing().userId;
+      allow delete: if isValidId(cartId) && (isOwner(cartId) || isAdmin());
+    }
+
+    // orders
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isAdmin() || (isVerified() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(orderId)
+        && isVerified()
+        && isValidOrder(incoming())
+        && hasValidTimestampsOnCreate()
+        && (
+          isAdmin() ||
+          (
+            incoming().userId == request.auth.uid &&
+            incoming().orderStatus == 'placed' &&
+            incoming().paymentStatus in ['pending', 'verification_pending']
+          )
+        );
+      allow update: if isValidId(orderId)
+        && isVerified()
+        && isValidOrder(incoming())
+        && hasValidTimestampsOnUpdate()
+        && incoming().userId == existing().userId
+        && (
+          isAdmin() ||
+          (
+            isOwner(existing().userId) &&
+            existing().orderStatus == 'placed' &&
+            incoming().orderStatus == 'cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['orderStatus', 'updatedAt', 'updatedBy'])
+          )
+        );
+      allow delete: if isValidId(orderId) && isAdmin();
+    }
+
+    // invoices
+    match /invoices/{invoiceId} {
+      allow get: if isValidId(invoiceId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isAdmin() || (isVerified() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(invoiceId)
+        && isVerified()
+        && isValidInvoice(incoming())
+        && hasValidTimestampsOnCreate()
+        && (
+          isAdmin() ||
+          (
+            incoming().userId == request.auth.uid &&
+            incoming().sourceType == 'order' &&
+            incoming().amountPaidInr == 0 &&
+            incoming().status in ['unpaid', 'verification_pending']
+          )
+        );
+      allow update: if isValidId(invoiceId)
+        && isVerified()
+        && isValidInvoice(incoming())
+        && hasValidTimestampsOnUpdate()
+        && incoming().userId == existing().userId
+        && (
+          isAdmin() ||
+          (
+            isOwner(existing().userId) &&
+            existing().status in ['unpaid', 'partially_paid'] &&
+            incoming().status == 'verification_pending' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt', 'updatedBy'])
+          )
+        );
+      allow delete: if isValidId(invoiceId) && isAdmin();
+    }
+
+    // payments
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isAdmin() || (isVerified() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(paymentId)
+        && isVerified()
+        && isValidPayment(incoming())
+        && hasValidTimestampsOnCreate()
+        && exists(/databases/$(database)/documents/invoices/$(incoming().invoiceId))
+        && (
+          isAdmin() ||
+          (
+            incoming().userId == request.auth.uid &&
+            incoming().status == 'submitted'
+          )
+        );
+      allow update: if isValidId(paymentId) && isAdmin() && isValidPayment(incoming()) && hasValidTimestampsOnUpdate() && incoming().userId == existing().userId;
+      allow delete: if isValidId(paymentId) && isAdmin();
+    }
+
+    // notifications
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isAdmin() || (isVerified() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(notificationId) && isAdmin() && isValidNotification(incoming()) && hasValidTimestampsOnCreate();
+      allow update: if isValidId(notificationId)
+        && isVerified()
+        && isValidNotification(incoming())
+        && hasValidTimestampsOnUpdate()
+        && incoming().userId == existing().userId
+        && (
+          isAdmin() ||
+          (isOwner(existing().userId) && incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt', 'updatedBy']))
+        );
+      allow delete: if isValidId(notificationId) && (isOwner(existing().userId) || isAdmin());
+    }
+
+    // settings (public-safe business profile & terms)
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if true;
+      allow create: if isValidId(settingId) && isAdmin() && isValidSettings(incoming()) && hasValidTimestampsOnCreate();
+      allow update: if isValidId(settingId) && isAdmin() && isValidSettings(incoming()) && hasValidTimestampsOnUpdate();
+      allow delete: if isValidId(settingId) && isAdmin();
+    }
+
+    // auditLogs
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId) && isAdmin() && isValidAuditLog(incoming()) && hasValidTimestampsOnCreate();
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}
